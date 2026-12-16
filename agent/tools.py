@@ -1,0 +1,541 @@
+"""Deterministic tool implementations from design doc section 3.
+
+These are plain functions over plain data -- no Claude, no network. The
+per-test-step loop (agent/loop.py) is what wires these to actual tool_use
+blocks and appends every call+result to the audit log; keeping that
+concern out of this module is what makes these easy to unit test.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from rank_bm25 import BM25Okapi
+
+from agent.schemas import (
+    LocateValueInput,
+    LocateValueOutput,
+    EvidenceItem,
+    FlagExceptionInput,
+    FlagExceptionOutput,
+    QueryTableInput,
+    QueryTableOutput,
+    ReadEvidenceInput,
+    ReadEvidenceOutput,
+    RequestAdditionalSupportInput,
+    RequestAdditionalSupportOutput,
+    SampleCoverage,
+    SearchCySupportInput,
+    SearchCySupportOutput,
+    SearchResult,
+)
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+
+# Search results are the single largest recurring cost in a run: they land
+# in the conversation and are re-sent (at cache rates) on every subsequent
+# turn. These bound one response as a whole rather than per result.
+_MAX_SEARCH_RESPONSE_CHARS = 6_000
+_MAX_SNIPPET_CHARS = 2_000
+_MIN_SNIPPET_CHARS = 400
+
+
+def _tokenize(text: str) -> list[str]:
+    return [t.lower() for t in _TOKEN_RE.findall(text)]
+
+
+def _searchable_text(item: EvidenceItem) -> str:
+    """The text BM25 indexes and the text a search snippet is built from."""
+    if item.extracted_text:
+        return item.extracted_text
+    if item.extracted_table:
+        return "\n".join(" | ".join(row) for row in item.extracted_table)
+    if item.source_type == "image_ocr":
+        return "[no extractable text -- likely a scanned page, OCR not run]"
+    return ""
+
+
+@dataclass
+class ToolContext:
+    """Per-control-run state the tools operate against and the audit-log
+    bookkeeping the loop needs. One instance per test-step conversation.
+    """
+
+    evidence_items: list[EvidenceItem]
+    exceptions: dict[str, FlagExceptionInput] = field(default_factory=dict)
+    support_requests: dict[str, RequestAdditionalSupportInput] = field(default_factory=dict)
+    evidence_ids_returned_by_search: set[str] = field(default_factory=set)
+
+    # Populated/used by agent/loop.py -- kept here (not bolted on post-hoc)
+    # so ToolContext is the single source of truth for per-run state.
+    model: str = ""
+    required_sample_ids: list[str] = field(default_factory=list)
+    # Last year's workpaper text, and this year's text that is not evidence
+    # (test step, objective, sample listing). Used only to catch a fact from
+    # LAST year being reported as observed THIS year.
+    py_text: str = ""
+    cy_reference_text: str = ""
+    # Where the support files are, so a table can be queried in full; and
+    # the rows a filtered query selected, per (file, sheet).
+    base_dir: Path | None = None
+    relied_rows: dict[tuple[str, str], set[int]] = field(default_factory=dict)
+    # Last year's procedures for this step (evidence plan), each to be accounted for.
+    py_procedure_ids: list[str] = field(default_factory=list)
+    _books: dict[str, object] = field(default_factory=dict, init=False)
+    last_sample_coverage: "SampleCoverage | None" = None
+    tool_call_count: int = 0
+
+    _evidence_by_id: dict[str, EvidenceItem] = field(default_factory=dict, init=False)
+    _bm25: BM25Okapi | None = field(default=None, init=False)
+    _bm25_items: list[EvidenceItem] = field(default_factory=list, init=False)
+    _exception_counter: "itertools.count" = field(default_factory=lambda: itertools.count(1), init=False)
+    _request_counter: "itertools.count" = field(default_factory=lambda: itertools.count(1), init=False)
+
+    def __post_init__(self) -> None:
+        self._evidence_by_id = {item.evidence_id: item for item in self.evidence_items}
+        indexable = [item for item in self.evidence_items if _searchable_text(item).strip()]
+        self._bm25_items = indexable
+        if indexable:
+            corpus = [_tokenize(_searchable_text(item)) for item in indexable]
+            self._bm25 = BM25Okapi(corpus)
+
+
+def search_cy_support(inp: SearchCySupportInput, ctx: ToolContext) -> SearchCySupportOutput:
+    candidates = ctx._bm25_items
+    if inp.evidence_types:
+        allowed = set(inp.evidence_types)
+        candidates = [item for item in candidates if item.source_type in allowed]
+
+    query_tokens = _tokenize(inp.query)
+    if not candidates or not query_tokens:
+        return SearchCySupportOutput(results=[])
+
+    # Gate on lexical overlap before ranking, don't rely on "BM25 score > 0"
+    # as the no-match signal. BM25's IDF is log((N-n+0.5)/(n+0.5)) -- with
+    # the small per-control evidence sets this tool actually sees, a term
+    # present in even one of a handful of documents can land n at roughly
+    # N/2 and drive idf to ~0, silently dropping a real match. Overlap is
+    # the real relevance gate; BM25 just orders the survivors.
+    query_token_set = set(query_tokens)
+    overlap_items: list[EvidenceItem] = []
+    overlap_corpus: list[list[str]] = []
+    for item in candidates:
+        tokens = _tokenize(_searchable_text(item))
+        if query_token_set & set(tokens):
+            overlap_items.append(item)
+            overlap_corpus.append(tokens)
+
+    if not overlap_items:
+        return SearchCySupportOutput(results=[])
+
+    bm25 = BM25Okapi(overlap_corpus)
+    scores = bm25.get_scores(query_tokens)
+
+    ranked = sorted(zip(overlap_items, scores), key=lambda pair: pair[1], reverse=True)
+    top = ranked[: inp.top_k]
+
+    # 2,000 chars, not a keyhole: an earlier 280-char snippet cap made the
+    # model re-search the SAME document over and over to fish out different
+    # fields (a real run's audit log showed successive queries that were
+    # just different field names from one approval email), burning turns
+    # and budget re-retrieving what one result should have shown whole.
+    # Per-control evidence pools are kept small by extraction chunking, so
+    # returning items nearly-whole is cheap; anything longer than the cap
+    # says so explicitly instead of truncating silently.
+    # Budget the WHOLE response, not each result independently. A snippet
+    # cap alone meant top_k=8 could return 8 x 2,000 chars -- roughly 4,000
+    # tokens that then sit in the conversation for every remaining turn.
+    # Allocating a shared budget makes a broad search return shorter
+    # snippets and a targeted one return near-full text, which is the right
+    # incentive: ask precisely, get more.
+    per_item = max(
+        _MIN_SNIPPET_CHARS, min(_MAX_SNIPPET_CHARS, _MAX_SEARCH_RESPONSE_CHARS // max(len(top), 1))
+    )
+
+    results = []
+    for item, score in top:
+        text = _searchable_text(item)
+        if len(text) > per_item:
+            text = text[:per_item] + f"\n...[truncated -- {len(text):,} chars total; search more specifically to see other parts]"
+        results.append(
+            SearchResult(
+                evidence_id=item.evidence_id,
+                source_file=item.source_file,
+                location=item.location,
+                snippet=text,
+                score=round(float(score), 4),
+            )
+        )
+
+    ctx.evidence_ids_returned_by_search.update(r.evidence_id for r in results)
+    return SearchCySupportOutput(results=results)
+
+
+def flag_exception(inp: FlagExceptionInput, ctx: ToolContext) -> FlagExceptionOutput:
+    exception_id = f"exc_{next(ctx._exception_counter):04d}"
+    ctx.exceptions[exception_id] = inp
+    return FlagExceptionOutput(exception_id=exception_id)
+
+
+def request_additional_support(
+    inp: RequestAdditionalSupportInput, ctx: ToolContext
+) -> RequestAdditionalSupportOutput:
+    request_id = f"req_{next(ctx._request_counter):04d}"
+    ctx.support_requests[request_id] = inp
+    return RequestAdditionalSupportOutput(request_id=request_id)
+
+
+def locate_value(parsed: "LocateValueInput", ctx: ToolContext) -> "LocateValueOutput":
+    """Is this value literally printed on this evidence item?
+
+    Exists because the model otherwise picks tickmark anchors BLIND. It
+    writes "approved 02/09/2026" having never seen the page; the renderer
+    then tries to find that text on the document, fails, and the callout is
+    silently dropped -- reported to a human afterwards, too late to fix.
+    A real run lost its approval tickmark exactly this way: the email
+    writes the date as "February 9, 2026", and the invoice number sitting
+    beside it would have matched perfectly.
+
+    So: let it check first. A failed lookup returns what IS on the page, so
+    the model can pick an anchor that will actually work rather than
+    guessing twice.
+
+    Matching is deliberately loose about punctuation and case but strict
+    about the digits -- "11,193.00" should find "11193.00", and neither
+    should find "11,194.00".
+    """
+    from agent.schemas import LocateValueOutput
+
+    item = ctx._evidence_by_id.get(parsed.evidence_id)
+    if item is None:
+        return LocateValueOutput(
+            found=False, note=f"no evidence item {parsed.evidence_id!r} -- use an id from a search result"
+        )
+
+    # Read the item's OWN text, not _searchable_text -- that helpfully
+    # substitutes a placeholder ("[no extractable text -- likely a scanned
+    # page...]") for an un-OCR'd image, which reads as real content here
+    # and would make this tool answer "not found, try one of these"
+    # about a page that has nothing on it at all.
+    text = item.extracted_text or (
+        "\n".join(" | ".join(row) for row in item.extracted_table) if item.extracted_table else ""
+    )
+    if not text.strip():
+        # An image-only page that was never OCR'd. "Not found" would be
+        # misleading: nothing is findable here, which is a different
+        # problem and a different fix.
+        return LocateValueOutput(
+            found=False,
+            note="this evidence has no readable text (an image-only page that was not "
+                 "transcribed), so nothing can be located on it. Do not anchor a tickmark here.",
+        )
+
+    def norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+
+    needle = norm(parsed.value)
+    if needle and needle in norm(text):
+        return LocateValueOutput(found=True)
+
+    # Offer what is actually there: the distinctive-looking tokens, which
+    # are what a tickmark would want to anchor on anyway.
+    candidates: list[str] = []
+    for token in re.findall(r"[^\s|]+", text):
+        cleaned = token.strip(".,;:()[]")
+        if len(cleaned) >= 4 and any(ch.isdigit() for ch in cleaned) and cleaned not in candidates:
+            candidates.append(cleaned)
+        if len(candidates) >= 12:
+            break
+    return LocateValueOutput(
+        found=False,
+        nearby=candidates,
+        note=f"{parsed.value!r} is not printed on this item. Anchor on one of `nearby` instead, "
+             f"or pick different evidence.",
+    )
+
+
+# --------------------------------------------------------------------------
+# Whole tables: filter, total, page -- every row, exact arithmetic
+# --------------------------------------------------------------------------
+
+_LOC = re.compile(r"^(?P<sheet>.+)!A(?P<head>\d+)(?:\+A(?P<start>\d+))?:(?P<col>[A-Z]+)(?P<end>\d+)$")
+_MAX_QUERY_RESPONSE_CHARS = 12_000
+
+
+def find_amount(inp: "FindAmountInput", ctx: ToolContext) -> "FindAmountOutput":
+    """Each figure asked for, and where it appears (_find_one)."""
+    from agent.schemas import FindAmountOutput
+
+    cap = 25 if len(inp.amounts) == 1 else 8     # keep a 40-figure answer readable
+    return FindAmountOutput(results=[_find_one(a, ctx, cap) for a in inp.amounts[:40]])
+
+
+def _find_one(amount: str, ctx: ToolContext, cap: int = 25) -> "AmountFound":
+    """Every place a figure appears in this year's support: workbook cells on
+    any sheet in the evidence (with the cell reference), and document text.
+
+    Exists for tying items to support -- a reconciling item to the tab that
+    supports it, a total to a schedule. A search ranks words, not figures,
+    and a real run tied none of a reconciliation's ten items to the
+    supporting tabs it was given. Signs are matched loosely (a schedule may
+    show as positive what a rec shows as negative) and said.
+    """
+    import re as _re
+
+    from agent.schemas import AmountFound, AmountHit
+
+    target = _num(amount)
+    if target is None:
+        return AmountFound(amount=str(amount), note=f"{amount!r} is not a number")
+    tol = 0.005
+    hits: list[AmountHit] = []
+    more = 0
+
+    def add(hit: AmountHit) -> None:
+        nonlocal more
+        if len(hits) < cap:
+            hits.append(hit)
+        else:
+            more += 1
+
+    by_file: dict[str, list[EvidenceItem]] = {}
+    for item in ctx.evidence_items:
+        by_file.setdefault(item.source_file, []).append(item)
+    for file, items in sorted(by_file.items()):
+        path = Path(ctx.base_dir) / file if ctx.base_dir else None
+        if file.lower().endswith((".xlsx", ".xlsm")) and path is not None and path.exists():
+            import openpyxl
+
+            sheets = {(table_parts(i) or (i.location.split("!", 1)[0],))[0] for i in items}
+            wb = ctx._books.get(str(path))
+            if wb is None:
+                wb = ctx._books[str(path)] = openpyxl.load_workbook(path, data_only=True, read_only=True)
+            for sheet in sorted(s for s in sheets if s in wb.sheetnames):
+                for row in wb[sheet].iter_rows():
+                    for cell in row:
+                        v = cell.value
+                        n = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+                        if n is None or abs(abs(n) - abs(target)) > tol:
+                            continue
+                        r = getattr(cell, "row", None)
+                        ref = getattr(cell, "coordinate", None)
+                        if r is None or ref is None:
+                            continue
+                        owner = next((i for i in items if (tp := table_parts(i)) and tp[0] == sheet
+                                      and tp[2] <= r <= tp[3]), None) \
+                            or next((i for i in items if i.location.startswith(sheet + "!")), items[0])
+                        context = " | ".join(str(c.value)[:30] for c in row
+                                             if getattr(c, "value", None) not in (None, "") and c is not cell)[:200]
+                        add(AmountHit(evidence_id=owner.evidence_id, source_file=file, location=f"{sheet}!{ref}",
+                                      context=context, sign="same" if (n < 0) == (target < 0) else "opposite"))
+            continue
+        for item in items:
+            text = item.extracted_text or ""
+            for m in _re.finditer(r"\(?-?\$?\d[\d,]*\.?\d*\)?-?", text):
+                n = _num(m.group(0).rstrip("-"))
+                if n is None or abs(abs(n) - abs(target)) > tol:
+                    continue
+                add(AmountHit(evidence_id=item.evidence_id, source_file=file, location=item.location,
+                              context=" ".join(text[max(0, m.start() - 80): m.end() + 80].split()),
+                              sign="same" if (n < 0 or m.group(0).startswith("(")) == (target < 0) else "opposite"))
+    ctx.evidence_ids_returned_by_search.update(h.evidence_id for h in hits)
+    # A clear tie (one or a few places) is relied on: its rows are marked in
+    # the workpaper's copy of the sheet.
+    if 0 < len(hits) <= 3:
+        for h in hits:
+            if "!" in h.location and h.source_file.lower().endswith((".xlsx", ".xlsm")):
+                sheet, ref = h.location.rsplit("!", 1)
+                ctx.relied_rows.setdefault((h.source_file, sheet), set()).add(int(_re.sub(r"[A-Z]", "", ref)))
+    note = "" if hits else "not found in this year's support (checked every evidence sheet and document)"
+    if more:
+        note = f"{more} more place(s) not shown -- the figure is common; narrow it with the row it should be on"
+    return AmountFound(amount=str(amount), hits=hits, note=note)
+
+
+def table_parts(item: EvidenceItem) -> tuple[str, int, int, int] | None:
+    """(sheet, header row, first data row, last data row) of a table item."""
+    m = _LOC.match(item.location or "")
+    if not m:
+        return None
+    head = int(m.group("head"))
+    return m.group("sheet"), head, int(m.group("start") or head + 1), int(m.group("end"))
+
+
+def _num(v) -> float | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v or "").strip().replace(",", "").replace("$", "")
+    neg = s.startswith("(") and s.endswith(")")
+    s = s.strip("()")
+    try:
+        n = float(s)
+    except ValueError:
+        return None
+    return -n if neg else n
+
+
+def _date(v) -> dt.date | None:
+    if isinstance(v, dt.datetime):
+        return v.date()
+    if isinstance(v, dt.date):
+        return v
+    s = str(v or "").strip()[:10]
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y"):
+        try:
+            return dt.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _show(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, dt.datetime):
+        return v.strftime("%m/%d/%Y") if v.time() == dt.time() else v.isoformat(sep=" ")
+    if isinstance(v, dt.date):
+        return v.strftime("%m/%d/%Y")
+    return str(v)
+
+
+def _holds(cell, op: str, want) -> bool:
+    text = _show(cell).strip()
+    if op == "blank":
+        return text == ""
+    if op == "not_blank":
+        return text != ""
+    if op in ("contains", "not_contains"):
+        hit = str(want or "").strip().lower() in text.lower()
+        return hit if op == "contains" else not hit
+    a, b = _num(cell), _num(want)
+    if a is None or b is None:
+        da, db = _date(cell), _date(want)
+        if da is not None and db is not None:
+            a, b = da.toordinal(), db.toordinal()
+    if a is not None and b is not None:
+        return {"=": a == b, "!=": a != b, ">": a > b, ">=": a >= b, "<": a < b, "<=": a <= b}[op]
+    x, y = text.lower(), str(want or "").strip().lower()
+    return {"=": x == y, "!=": x != y, ">": x > y, ">=": x >= y, "<": x < y, "<=": x <= y}[op]
+
+
+def _table_rows(item: EvidenceItem, ctx: ToolContext) -> tuple[list[str], list[tuple[int, list]]] | None:
+    """The whole table the item is part of: headings and (row number, values),
+    read from the workbook itself from the heading row down."""
+    parts = table_parts(item)
+    if parts is None:
+        return None
+    sheet, head, _s, _e = parts
+    path = (ctx.base_dir / item.source_file) if ctx.base_dir else None
+    if path is not None and path.exists():
+        import openpyxl
+
+        wb = ctx._books.get(str(path))
+        if wb is None:
+            wb = ctx._books[str(path)] = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        if sheet in wb.sheetnames:
+            rows = wb[sheet].iter_rows(min_row=head, values_only=True)
+            heads = list(next(rows, ()))
+            body = [(head + 1 + i, list(r)) for i, r in enumerate(rows)
+                    if any(v not in (None, "") for v in r)]
+            return _named(heads), body
+    # The file is not at hand: the extracted parts of the same table.
+    heads, body = [], []
+    for it in ctx.evidence_items:
+        p = table_parts(it) if it.source_file == item.source_file and it.extracted_table else None
+        if p and p[0] == sheet and p[1] == head:
+            heads = it.extracted_table[0]
+            body += [(p[2] + i, row) for i, row in enumerate(it.extracted_table[1:])]
+    return _named(heads), sorted(body)
+
+
+def _named(heads: list) -> list[str]:
+    from openpyxl.utils import get_column_letter
+
+    out, seen = [], {}
+    for i, h in enumerate(heads, start=1):
+        name = str(h).strip() if h not in (None, "") else f"Column {get_column_letter(i)}"
+        seen[name] = seen.get(name, 0) + 1
+        out.append(name if seen[name] == 1 else f"{name} ({seen[name]})")
+    return out
+
+
+def _column(name: str, heads: list[str]) -> int | None:
+    low = name.strip().lower()
+    exact = [i for i, h in enumerate(heads) if h.lower() == low]
+    if exact:
+        return exact[0]
+    near = [i for i, h in enumerate(heads) if low in h.lower()]
+    return near[0] if len(near) == 1 else None
+
+
+def query_table(inp: QueryTableInput, ctx: ToolContext) -> QueryTableOutput:
+    item = ctx._evidence_by_id.get(inp.table)
+    found = _table_rows(item, ctx) if item is not None else None
+    if not found:
+        return QueryTableOutput(table=inp.table, rows_in_table=0, rows_matched=0, columns=[], rows=[],
+                                note="not a workbook table -- give the evidence_id of a table from the inventory")
+    heads, body = found
+    sheet = table_parts(item)[0]
+    label = f"{item.source_file} / {sheet}"
+    wanted = [(f, _column(f.column, heads)) for f in inp.filters]
+    unknown = [f.column for f, i in wanted if i is None] + [c for c in inp.columns + inp.total if _column(c, heads) is None]
+    if unknown:
+        return QueryTableOutput(table=label, rows_in_table=len(body), rows_matched=0, columns=heads, rows=[],
+                                note=f"no column matches {unknown}; the columns are listed above")
+    matched = [(r, vals) for r, vals in body
+               if all(_holds(vals[i] if i < len(vals) else None, f.op, f.value) for f, i in wanted)]
+    show = [_column(c, heads) for c in inp.columns] or list(range(len(heads)))
+    totals = {heads[_column(c, heads)]: round(sum(n for _r, v in matched
+                                                  if (n := _num(v[_column(c, heads)] if _column(c, heads) < len(v) else None)) is not None), 2)
+              for c in inp.total}
+
+    def cover(r: int) -> str:
+        for it in ctx.evidence_items:
+            p = table_parts(it) if it.source_file == item.source_file else None
+            if p and p[0] == sheet and p[2] <= r <= p[3]:
+                return it.evidence_id
+        return item.evidence_id
+
+    rows, used, truncated = [], 0, False
+    for r, vals in matched[inp.offset: inp.offset + inp.limit]:
+        row = {"row": r, "evidence_id": cover(r)}
+        row.update({heads[i]: _show(vals[i] if i < len(vals) else None)[:80] for i in show})
+        size = len(str(row))
+        if rows and used + size > _MAX_QUERY_RESPONSE_CHARS:
+            truncated = True
+            break
+        rows.append(row)
+        used += size
+    shown_to = inp.offset + len(rows)
+    note = ""
+    if truncated or shown_to < len(matched):
+        truncated = True
+        note = f"rows {inp.offset + 1}-{shown_to} of {len(matched)} matching shown; use offset={shown_to} for more"
+    ctx.evidence_ids_returned_by_search.update({row["evidence_id"] for row in rows} | {item.evidence_id})
+    if inp.filters and matched:
+        ctx.relied_rows.setdefault((item.source_file, sheet), set()).update(r for r, _v in matched[:2000])
+    return QueryTableOutput(table=label, rows_in_table=len(body), rows_matched=len(matched),
+                            columns=[heads[i] for i in show], rows=rows, totals=totals,
+                            truncated=truncated, note=note)
+
+
+_READ_CHUNK = 8_000
+
+
+def read_evidence(inp: ReadEvidenceInput, ctx: ToolContext) -> ReadEvidenceOutput:
+    """The full text of one evidence item, in pieces -- a dense page is not
+    cut to what a search shows."""
+    item = ctx._evidence_by_id.get(inp.evidence_id)
+    if item is None:
+        return ReadEvidenceOutput(evidence_id=inp.evidence_id, text="(no such evidence_id)", total_chars=0)
+    text = _searchable_text(item)
+    piece = text[inp.offset: inp.offset + _READ_CHUNK]
+    nxt = inp.offset + _READ_CHUNK if inp.offset + _READ_CHUNK < len(text) else None
+    ctx.evidence_ids_returned_by_search.add(item.evidence_id)
+    return ReadEvidenceOutput(evidence_id=item.evidence_id, text=piece, total_chars=len(text), next_offset=nxt)

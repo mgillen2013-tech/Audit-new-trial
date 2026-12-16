@@ -38,6 +38,7 @@ building a control.json.
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import shutil
@@ -53,6 +54,9 @@ from agent.costs import TokenLedger, prices_for
 from agent.intake import build_manifest_from_any_columns, read_excel_rows, split_test_steps
 from agent.loop import DEFAULT_MODEL, MAX_TOOL_ITERATIONS, MAX_TOTAL_TOKENS
 from agent.extraction.email_convert import expand_emails
+from agent.per_sample import (
+    merge_evidence_maps, merge_results, one_selection, selections,
+)
 from agent.run_control import iter_control_results
 from agent.schemas import ConclusionOutput
 from agent.build_cy_workpaper import build_cy_workpaper, check_py_template
@@ -262,6 +266,52 @@ if sheet_names and st.checkbox(
 ):
     population_tab = st.selectbox("Which tab is the full population?", sheet_names, key="population_tab")
 
+# Which tab holds the selections -- picked here, under the upload, so the
+# number of selections can be said straight away.
+shared_tab = None
+if sheet_names:
+    shared_tab = st.selectbox("Which tab holds the sample selections?", sheet_names, key="sampletab_all")
+
+
+def _listing_selections(upload, tab: str):
+    """The selections on the listing's tab, [(sample_id, label)] -- or the
+    error reading it. Cached: Streamlit reruns the page on every click."""
+    import hashlib
+
+    data = upload.getvalue()
+    key = ("selections", upload.name, tab, hashlib.sha256(data).hexdigest())
+    cached = st.session_state.get("_selection_preview")
+    if cached and cached[0] == key:
+        return cached[1]
+    try:
+        with tempfile.TemporaryDirectory() as _tmp:
+            _path = Path(_tmp) / upload.name
+            _path.write_bytes(data)
+            _rows = read_excel_rows(_path, sheet_name=tab)
+        found = selections({"TS-1": build_manifest_from_any_columns(_rows, test_step_id="TS-1")})
+    except Exception as exc:  # noqa: BLE001 -- shown beside the picker, not a crash
+        found = exc
+    st.session_state["_selection_preview"] = (key, found)
+    return found
+
+
+# How many selections the listing holds -- said before the run, so a wrong
+# count (a title line read as a selection, a missing row) is caught before
+# any money is spent.
+listing_selections: list[tuple[str, str]] = []
+if pop_sample_file is not None and shared_tab:
+    _tab = shared_tab
+    _found = _listing_selections(pop_sample_file, _tab)
+    if isinstance(_found, Exception):
+        st.error(f"Couldn't count the selections on tab {_tab!r}: {_found}")
+    elif not _found:
+        st.warning(f"No selections found on tab {_tab!r}.")
+    else:
+        listing_selections = _found
+        st.success(f"**{len(_found)} selection{'s' if len(_found) != 1 else ''}** found on tab *{_tab}*:")
+        for _i, (_sid, _label) in enumerate(_found, start=1):
+            st.markdown(f"{_i}. {_label}")
+
 # ── 3. Test steps ────────────────────────────────────────────────────────────
 st.header("3. Test steps")
 steps_text = st.text_area(
@@ -282,10 +332,10 @@ if parsed_steps:
 # Most controls draw every step's selections from one tab, so that is one
 # pick; a control whose steps use different tabs can say so.
 sample_tab_for: dict[int, str | None] = {}
+per_step = False
 if not sheet_names:
     st.info("Upload the sample listing above to pick the tab with the sample selections.")
 elif parsed_steps:
-    shared_tab = st.selectbox("Which tab holds the sample selections?", sheet_names, key="sampletab_all")
     per_step = len(parsed_steps) > 1 and len(sheet_names) > 1 and st.checkbox(
         "The test steps use different tabs", key="sampletab_per_step"
     )
@@ -295,6 +345,8 @@ elif parsed_steps:
                          index=sheet_names.index(shared_tab), key=f"sampletab_{n}")
             if per_step else shared_tab
         )
+
+
 
 # The id is derived from the step's own number, not typed: everything
 # downstream only needs it unique and stable within the run.
@@ -346,12 +398,37 @@ if py_testing_file is not None:
             f"Why: {_why}\n\n"
             "Fix: upload the original prior-year workpaper (.xlsx) instead."
         )
-cy_support_files = st.file_uploader(
-    "CY support evidence (one or more)", type=["pdf", "xlsx", "xlsm", "msg", "eml"],
-    accept_multiple_files=True,
-    help="Emails (.msg from Outlook, or .eml) are read with their attachments. "
-         "An old-format .xls workbook cannot be read: open it in Excel and save it as .xlsx first.",
-)
+_SUPPORT_TYPES = ["pdf", "xlsx", "xlsm", "msg", "eml"]
+_SUPPORT_HELP = ("Emails (.msg from Outlook, or .eml) are read with their attachments. "
+                 "An old-format .xls workbook cannot be read: open it in Excel and save it as .xlsx first.")
+# Several selections from one listing tab: each selection's support in its
+# own box, and each selection tested on its own, one after another -- the
+# agent never has to guess which document is which selection's.
+per_selection = len(listing_selections) > 1 and not per_step
+selection_files: list[list] = []
+shared_files: list = []
+output_mode = "one"
+if per_selection:
+    st.markdown(f"**CY support for each of the {len(listing_selections)} selections** -- each selection is "
+                "tested on its own, one after another, with its own support plus the shared files.")
+    for _i, (_sid, _label) in enumerate(listing_selections, start=1):
+        selection_files.append(st.file_uploader(
+            f"CY support -- Selection {_i} ({_label})", type=_SUPPORT_TYPES, accept_multiple_files=True,
+            key=f"cy_support_selection_{_i}", help=_SUPPORT_HELP) or [])
+    shared_files = st.file_uploader(
+        "Shared CY support (applies to every selection -- e.g. a policy or a branch-wide report)",
+        type=_SUPPORT_TYPES, accept_multiple_files=True, key="cy_support_shared", help=_SUPPORT_HELP) or []
+    output_mode = "one" if st.radio(
+        "Workpaper output", ["All selections in one workbook", "One workbook per selection"],
+        key="output_mode", horizontal=True,
+        help="One workbook: one set of tabs per selection, as last year's workpaper lays them out. "
+             "One per selection: a separate workpaper file for each selection.",
+    ) == "All selections in one workbook" else "separate"
+    cy_support_files = [f for _fs in selection_files for f in _fs] + list(shared_files)
+else:
+    cy_support_files = st.file_uploader(
+        "CY support evidence (one or more)", type=_SUPPORT_TYPES, accept_multiple_files=True, help=_SUPPORT_HELP,
+    )
 ocr_scanned_pages = st.checkbox(
     "Read scanned/image-only pages with vision OCR",
     value=True,
@@ -581,7 +658,7 @@ def _render_result(test_step_id: str, result: dict) -> None:
 
 
 def _build_workpaper(spec, results, py_name, run_dir, manifests, pop_name, pop_tab, ledger,
-                     client=None, model_name="") -> dict:
+                     client=None, model_name="", out_subdir: str = "", name_suffix: str = "") -> dict:
     """Build the workpaper from whatever results exist; return what the page shows.
 
     Used at the end of a run AND to recover an interrupted one, so a run
@@ -595,11 +672,12 @@ def _build_workpaper(spec, results, py_name, run_dir, manifests, pop_name, pop_t
         "wp_warnings": [], "mirror_flags": [], "support_check": [],
     }
     try:
+        out_dir = Path(run_dir) / out_subdir if out_subdir else Path(run_dir)
         outcome = build_cy_workpaper(
             spec,
             results,
             py_name,
-            Path(run_dir),
+            out_dir,
             support_dir=Path(run_dir),
             sample_manifests=manifests,
             population_workbook=pop_name,
@@ -614,7 +692,7 @@ def _build_workpaper(spec, results, py_name, run_dir, manifests, pop_name, pop_t
             mirror_flags=[f.__dict__ for f in outcome.mirror_flags],
             support_check=list(outcome.support_check),
             wp_bytes=outcome.path.read_bytes(),
-            wp_name=outcome.path.name,
+            wp_name=(f"{outcome.path.stem}{name_suffix}{outcome.path.suffix}" if name_suffix else outcome.path.name),
             wp_mirrored=outcome.mirrored_py,
             wp_fallback_reason=outcome.fallback_reason,
             wp_nothing_concluded=outcome.nothing_concluded,
@@ -628,6 +706,127 @@ def _build_workpaper(spec, results, py_name, run_dir, manifests, pop_name, pop_t
         st.warning(f"Couldn't generate the workpaper file: {exc}")
     return out
 
+
+
+
+# ── Several selections, one after another ───────────────────────────────────
+
+
+def _stage_selection_files(tmp_dir: Path, selection_files: list[list], shared_files: list):
+    """Each selection's uploads and the shared ones written to the run folder.
+    Two different files with the same name (each selection's "Checklist.pdf")
+    are kept apart by a prefix. Returns (names per selection, shared names,
+    notes about emails)."""
+    written: dict[str, bytes] = {}
+
+    def put(upload, prefix: str) -> str:
+        data, name = upload.getvalue(), upload.name
+        if name in written and written[name] != data:
+            name = f"{prefix} - {upload.name}"
+        written[name] = data
+        (tmp_dir / name).write_bytes(data)
+        return name
+
+    shared = [put(f, "Shared") for f in shared_files]
+    per = [[put(f, f"Selection {i}") for f in files] for i, files in enumerate(selection_files, start=1)]
+    notes: list[str] = []
+    names: list[list[str]] = []
+    for group in per:
+        paths, more = expand_emails([tmp_dir / n for n in group])
+        notes += more
+        names.append([p.name for p in paths])
+    paths, more = expand_emails([tmp_dir / n for n in shared])
+    return names, [p.name for p in paths], notes + more
+
+
+def _finish_selections(per: list[dict], mode: str, py_name: str, run_dir, pop_name: str, pop_tab, ledger,
+                       client=None, model_name: str = "") -> dict:
+    """The workpaper(s) from the selections tested: one workbook for the
+    control (results merged) or one per selection."""
+    if mode == "one":
+        results = merge_results([(p["label"], p["results"]) for p in per])
+        spec = copy.deepcopy(per[0]["spec"])
+        spec["cy_support_files"] = list(dict.fromkeys(f for p in per for f in p["spec"]["cy_support_files"]))
+        emap = merge_evidence_maps([p["spec"].get("evidence_map") for p in per])
+        if emap is None:
+            spec.pop("evidence_map", None)
+        else:
+            spec["evidence_map"] = emap
+        ids = [p["sample_id"] for p in per]
+        manifests = {step: m.model_copy(update={"samples": [x for x in m.samples if x.sample_id in ids],
+                                                 "sample_size": len([x for x in m.samples if x.sample_id in ids])})
+                     for step, m in per[0]["all_manifests"].items()}
+        out = _build_workpaper(spec, results, py_name, run_dir, manifests, pop_name, pop_tab, ledger,
+                               client=client, model_name=model_name, out_subdir="combined")
+        out["results_by_selection"] = [(f"Selection {p['label']}: {p['title']}", p["results"]) for p in per]
+        return out
+    outs = []
+    for p in per:
+        o = _build_workpaper(p["spec"], p["results"], py_name, run_dir, p["manifests"], pop_name, pop_tab, ledger,
+                             client=client, model_name=model_name, out_subdir=f"selection_{p['label']}",
+                             name_suffix=f" - Selection {p['label']}")
+        outs.append((f"Selection {p['label']}: {p['title']}", o))
+    first = dict(outs[0][1])
+    first["outputs"] = outs
+    first["results_by_selection"] = [(title, o["results"]) for title, o in outs]
+    return first
+
+
+def _run_per_selection(spec, tmp_dir: Path, client, manifests, sels, selection_names, shared_names, mode: str,
+                       ledger, py_name: str, pop_name: str, pop_tab) -> dict:
+    """Each selection tested in full -- the evidence plan, every test step --
+    with its own support plus the shared files, before the next one starts.
+    The whole-control spending cap covers all the selections together."""
+    progress = st.empty()
+    per: list[dict] = []
+    spent = 0
+    st.session_state["partial_run"] = {
+        "multi": True, "per": per, "mode": mode, "py_name": py_name, "pop_name": pop_name, "pop_tab": pop_tab,
+        "run_dir": str(tmp_dir), "ledger": ledger, "count": len(sels),
+    }
+    for i, (sid, title) in enumerate(sels, start=1):
+        st.header(f"Selection {i} of {len(sels)}: {title}")
+        spec_i = copy.deepcopy(spec)
+        spec_i.pop("evidence_map", None)        # each selection's own plan, from its own support
+        spec_i["cy_support_files"] = selection_names[i - 1] + shared_names + [spec["sample_listing_file"]]
+        results_i: dict = {}
+        entry = {"label": str(i), "title": title, "sample_id": sid, "spec": spec_i, "results": results_i,
+                 "manifests": one_selection(manifests, sid), "all_manifests": manifests}
+        per.append(entry)
+        step_tokens: dict[str, int] = {}
+        ocr_tokens = {"n": 0}
+
+        def _turn(step_id, turn, tokens, log, i=i, step_tokens=step_tokens):
+            step_tokens[step_id] = tokens
+            progress.info(f"Selection {i} of {len(sels)} -- running **{step_id}** -- turn {turn}/{MAX_TOOL_ITERATIONS}, "
+                          f"~{tokens:,} cost-weighted tokens on this step, {len(log)} tool call(s).")
+
+        def _ocr(source_file, page_num, ok, tokens, i=i, ocr_tokens=ocr_tokens):
+            ocr_tokens["n"] = tokens
+            progress.info(f"Selection {i} of {len(sels)} -- {'transcribed' if ok else 'could not transcribe'} "
+                          f"scanned page {source_file} p.{page_num}")
+
+        for step_id, result in iter_control_results(
+            spec_i, tmp_dir, client, model, sample_manifests=entry["manifests"],
+            max_total_tokens=int(max_total_tokens), on_turn=_turn, ocr_scanned_pages=ocr_scanned_pages,
+            on_ocr=_ocr, max_run_tokens=max(int(max_run_tokens) - spent, 0), ledger=ledger,
+        ):
+            progress.empty()
+            results_i[step_id] = result
+            if len(results_i) == 1:
+                try:
+                    _render_evidence_map(spec_i.get("evidence_map"))
+                except Exception:  # noqa: BLE001 -- display only
+                    pass
+            try:
+                _render_result(step_id, result)
+            except Exception as exc:  # noqa: BLE001
+                st.warning(f"Couldn't display {step_id} ({exc}). The result is still included in the workpaper.")
+        spent += sum(step_tokens.values()) + ocr_tokens["n"]
+    progress.info("All selections tested -- building the workpaper" + ("s" if mode == "separate" else "") + "...")
+    out = _finish_selections(per, mode, py_name, tmp_dir, pop_name, pop_tab, ledger, client=client, model_name=model)
+    progress.empty()
+    return out
 
 # ── Run ───────────────────────────────────────────────────────────────────
 st.header("5. Run")
@@ -643,7 +842,25 @@ st.caption(
 # workpaper, and the finished steps -- already paid for -- vanished with it.
 # Each finished step is now saved as it completes, so it can be recovered.
 _partial = st.session_state.get("partial_run")
-if _partial and not run_clicked:
+if _partial and _partial.get("multi") and not run_clicked:
+    _done_sel = [p for p in _partial["per"] if p["results"]]
+    st.warning(
+        "**The last run stopped before it finished** -- usually because something on "
+        "the page was clicked while it ran.\n\n"
+        f"Selections started: {len(_done_sel)} of {_partial['count']}."
+    )
+    if _done_sel and st.button("Build the workpaper from the selections tested so far"):
+        st.session_state["run_output"] = _finish_selections(
+            _done_sel, _partial["mode"], _partial["py_name"], _partial["run_dir"], _partial["pop_name"],
+            _partial["pop_tab"], _partial["ledger"],
+            client=AnthropicFoundry(api_key=api_key, resource=resource) if api_key and resource else None,
+            model_name=model,
+        )
+        st.session_state.pop("partial_run", None)
+        st.session_state.pop("run_dir", None)
+        shutil.rmtree(_partial["run_dir"], ignore_errors=True)
+        st.rerun()
+elif _partial and not run_clicked:
     _done = [t for t in _partial["step_ids"] if t in _partial["results"]]
     _missing = [t for t in _partial["step_ids"] if t not in _partial["results"]]
     st.warning(
@@ -680,6 +897,10 @@ if run_clicked:
         errors.append("Upload a PY testing workpaper.")
     if not cy_support_files:
         errors.append("Upload at least one CY support file.")
+    elif per_selection:
+        for _i, (_sid, _label) in enumerate(listing_selections, start=1):
+            if not selection_files[_i - 1] and not shared_files:
+                errors.append(f"Upload CY support for selection {_i} ({_label}), or put it in the shared box.")
     if not api_key or not resource:
         errors.append("Fill in the Foundry API key and resource name in the sidebar.")
 
@@ -696,11 +917,18 @@ if run_clicked:
             st.session_state["run_dir"] = tmp
             tmp_dir = Path(tmp)
             (tmp_dir / py_testing_file.name).write_bytes(py_testing_file.getvalue())
-            for f in cy_support_files:
-                (tmp_dir / f.name).write_bytes(f.getvalue())
-            # Each email becomes a PDF plus its readable attachments, so
-            # every later step reads it like any other support file.
-            support_paths, email_notes = expand_emails([tmp_dir / f.name for f in cy_support_files])
+            selection_names: list[list[str]] = []
+            shared_names: list[str] = []
+            if per_selection:
+                selection_names, shared_names, email_notes = _stage_selection_files(
+                    tmp_dir, selection_files, shared_files)
+                support_paths = [tmp_dir / n for ns in selection_names for n in ns] + [tmp_dir / n for n in shared_names]
+            else:
+                for f in cy_support_files:
+                    (tmp_dir / f.name).write_bytes(f.getvalue())
+                # Each email becomes a PDF plus its readable attachments, so
+                # every later step reads it like any other support file.
+                support_paths, email_notes = expand_emails([tmp_dir / f.name for f in cy_support_files])
             for note in email_notes:
                 st.warning(note)
             pop_sample_path = tmp_dir / pop_sample_file.name
@@ -747,75 +975,82 @@ if run_clicked:
             }
             client = AnthropicFoundry(api_key=api_key, resource=resource)
 
-            # Live progress -- a step can run for a couple of minutes across
-            # several tool calls, and iter_control_results only yields once a
-            # step is fully done or aborted. Without this there is no
-            # visibility (and no cost signal) while the money is being spent.
-            progress = st.empty()
-
-            def _show_ocr(source_file: str, page_num: int, ok: bool, tokens: int) -> None:
-                # OCR runs before the tool loop, so its spend sits OUTSIDE
-                # the per-step cap and can't trip it -- showing the running
-                # total is what keeps it from being invisible money.
-                progress.info(
-                    f"{'Transcribed' if ok else 'Could not transcribe'} scanned page — "
-                    f"{source_file} p.{page_num} · ~{tokens:,} cost-weighted tokens on OCR so far"
+            if per_selection:
+                ledger = TokenLedger(model)
+                st.session_state["run_output"] = _run_per_selection(
+                    spec, tmp_dir, client, sample_manifests, listing_selections, selection_names, shared_names,
+                    output_mode, ledger, py_testing_file.name, pop_sample_file.name, population_tab,
                 )
+            else:
+                # Live progress -- a step can run for a couple of minutes across
+                # several tool calls, and iter_control_results only yields once a
+                # step is fully done or aborted. Without this there is no
+                # visibility (and no cost signal) while the money is being spent.
+                progress = st.empty()
 
-            def _show_progress(step_id: str, turn: int, tokens: int, log: list) -> None:
-                progress.info(
-                    f"Running **{step_id}** — turn {turn}/{MAX_TOOL_ITERATIONS}, ~{tokens:,} cost-weighted "
-                    f"tokens used so far, {len(log)} tool call(s) made. (Cap: {int(max_total_tokens):,})"
-                )
-
-            ledger = TokenLedger(model)
-            all_results = {}
-            # Saved BEFORE the first step, and updated as each finishes (the
-            # dict is shared, so filling all_results fills this too).
-            st.session_state["partial_run"] = {
-                "spec": spec, "results": all_results, "manifests": sample_manifests,
-                "py_name": py_testing_file.name, "pop_name": pop_sample_file.name,
-                "pop_tab": population_tab, "run_dir": tmp, "ledger": ledger,
-                "step_ids": [s["test_step_id"] for s in test_steps],
-            }
-            for test_step_id, result in iter_control_results(
-                spec,
-                tmp_dir,
-                client,
-                model,
-                sample_manifests=sample_manifests,
-                max_total_tokens=int(max_total_tokens),
-                on_turn=_show_progress,
-                ocr_scanned_pages=ocr_scanned_pages,
-                on_ocr=_show_ocr,
-                max_run_tokens=int(max_run_tokens),
-                ledger=ledger,
-            ):
-                progress.empty()
-                # Record the result BEFORE trying to display it, and never
-                # let a display failure escape. This loop sits between a
-                # finished agent run and the workpaper build, so an
-                # exception here throws away work that has already been
-                # paid for -- which is exactly what happened when a field
-                # removed from the schema was still referenced below.
-                all_results[test_step_id] = result
-                if len(all_results) == 1:
-                    try:
-                        _render_evidence_map(spec.get("evidence_map"))
-                    except Exception:  # noqa: BLE001 -- display only
-                        pass
-                try:
-                    _render_result(test_step_id, result)
-                except Exception as exc:  # noqa: BLE001
-                    st.warning(
-                        f"Couldn't display {test_step_id} ({exc}). The result is still "
-                        f"included in the workpaper below."
+                def _show_ocr(source_file: str, page_num: int, ok: bool, tokens: int) -> None:
+                    # OCR runs before the tool loop, so its spend sits OUTSIDE
+                    # the per-step cap and can't trip it -- showing the running
+                    # total is what keeps it from being invisible money.
+                    progress.info(
+                        f"{'Transcribed' if ok else 'Could not transcribe'} scanned page — "
+                        f"{source_file} p.{page_num} · ~{tokens:,} cost-weighted tokens on OCR so far"
                     )
 
-            st.session_state["run_output"] = _build_workpaper(
-                spec, all_results, py_testing_file.name, tmp_dir, sample_manifests,
-                pop_sample_file.name, population_tab, ledger, client=client, model_name=model,
-            )
+                def _show_progress(step_id: str, turn: int, tokens: int, log: list) -> None:
+                    progress.info(
+                        f"Running **{step_id}** — turn {turn}/{MAX_TOOL_ITERATIONS}, ~{tokens:,} cost-weighted "
+                        f"tokens used so far, {len(log)} tool call(s) made. (Cap: {int(max_total_tokens):,})"
+                    )
+
+                ledger = TokenLedger(model)
+                all_results = {}
+                # Saved BEFORE the first step, and updated as each finishes (the
+                # dict is shared, so filling all_results fills this too).
+                st.session_state["partial_run"] = {
+                    "spec": spec, "results": all_results, "manifests": sample_manifests,
+                    "py_name": py_testing_file.name, "pop_name": pop_sample_file.name,
+                    "pop_tab": population_tab, "run_dir": tmp, "ledger": ledger,
+                    "step_ids": [s["test_step_id"] for s in test_steps],
+                }
+                for test_step_id, result in iter_control_results(
+                    spec,
+                    tmp_dir,
+                    client,
+                    model,
+                    sample_manifests=sample_manifests,
+                    max_total_tokens=int(max_total_tokens),
+                    on_turn=_show_progress,
+                    ocr_scanned_pages=ocr_scanned_pages,
+                    on_ocr=_show_ocr,
+                    max_run_tokens=int(max_run_tokens),
+                    ledger=ledger,
+                ):
+                    progress.empty()
+                    # Record the result BEFORE trying to display it, and never
+                    # let a display failure escape. This loop sits between a
+                    # finished agent run and the workpaper build, so an
+                    # exception here throws away work that has already been
+                    # paid for -- which is exactly what happened when a field
+                    # removed from the schema was still referenced below.
+                    all_results[test_step_id] = result
+                    if len(all_results) == 1:
+                        try:
+                            _render_evidence_map(spec.get("evidence_map"))
+                        except Exception:  # noqa: BLE001 -- display only
+                            pass
+                    try:
+                        _render_result(test_step_id, result)
+                    except Exception as exc:  # noqa: BLE001
+                        st.warning(
+                            f"Couldn't display {test_step_id} ({exc}). The result is still "
+                            f"included in the workpaper below."
+                        )
+
+                st.session_state["run_output"] = _build_workpaper(
+                    spec, all_results, py_testing_file.name, tmp_dir, sample_manifests,
+                    pop_sample_file.name, population_tab, ledger, client=client, model_name=model,
+                )
             # Finished normally: nothing to recover, and the staged copies of
             # the evidence are no longer needed on disk.
             st.session_state.pop("partial_run", None)
@@ -827,19 +1062,16 @@ if run_clicked:
 # Rendered OUTSIDE the run-click block so results and the download button
 # survive Streamlit's script reruns (every widget click is a rerun -- without
 # this, clicking Download would blank the whole results view).
-_out = st.session_state.get("run_output")
-if _out:
-    if not run_clicked:  # freshly-run results were already rendered live above
-        st.header("Results (last run)")
-        for _tsid, _result in _out["results"].items():
-            _render_result(_tsid, _result)
-        if _out.get("ledger") is not None:
-            _render_token_burn(_out["ledger"])
+
+
+def _show_workpaper(_out: dict) -> None:
+    """The download and the checks for one workpaper."""
     if _out["wp_bytes"]:
         st.download_button(
             "⬇️ Download CY workpaper (DRAFT)",
             data=_out["wp_bytes"],
             file_name=_out["wp_name"],
+            key=f"download_{_out['wp_name']}",
             mime=(
                 "application/pdf"
                 if _out["wp_name"].endswith(".pdf")
@@ -931,3 +1163,23 @@ if _out:
             ):
                 for w in _out["wp_warnings"]:
                     st.markdown(f"- {w}")
+
+
+_out = st.session_state.get("run_output")
+if _out:
+    if not run_clicked:  # freshly-run results were already rendered live above
+        st.header("Results (last run)")
+        if _out.get("results_by_selection"):
+            for _title, _res in _out["results_by_selection"]:
+                st.header(_title)
+                for _tsid, _result in _res.items():
+                    _render_result(_tsid, _result)
+        else:
+            for _tsid, _result in _out["results"].items():
+                _render_result(_tsid, _result)
+        if _out.get("ledger") is not None:
+            _render_token_burn(_out["ledger"])
+    for _wp_title, _wp in (_out.get("outputs") or [(None, _out)]):
+        if _wp_title:
+            st.subheader(f"Workpaper -- {_wp_title}")
+        _show_workpaper(_wp)

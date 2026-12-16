@@ -201,9 +201,16 @@ def read_excel_rows(path: str | Path, sheet_name: str | None = None) -> list[dic
     wb = openpyxl.load_workbook(path, data_only=True)
     ws = wb[sheet_name] if sheet_name else wb.active
 
-    all_rows = list(ws.iter_rows())
+    all_rows = [r for r in ws.iter_rows() if any(c.value not in (None, "") for c in r)]
     if not all_rows:
         return []
+    # The heading row is the first row filled across most of the table, not
+    # row 1: a title line above the headings ("Updated Selections 7.15") was
+    # read as a selection and the headings as another -- one JE became three.
+    filled = [sum(c.value not in (None, "") for c in r) for r in all_rows[:15]]
+    widest = max(filled)
+    start = next(i for i, n in enumerate(filled) if n >= max(2, -(-widest * 6 // 10))) if widest >= 2 else 0
+    all_rows = all_rows[start:]
 
     header_row = all_rows[0]
     headers = [

@@ -370,3 +370,18 @@ def test_pasted_numbered_steps_are_previewed_as_separate_steps():
     assert "**1.** Verify the invoice was approved." in shown
     assert "**2.** Agree the amount to E1." in shown
     assert any("Found 2 test step(s)" in c.value for c in at.caption)
+
+
+def test_one_workbook_per_selection_each_gets_its_own_download():
+    at = _app()
+    first = {"results": {}, "wp_bytes": b"PK one", "wp_name": "C_CY - Selection 1.xlsx", "ledger": None,
+             "wp_mirrored": True, "mirror_flags": [], "support_check": [], "wp_warnings": []}
+    second = {**first, "wp_bytes": b"PK two", "wp_name": "C_CY - Selection 2.xlsx"}
+    at.session_state["run_output"] = {**first, "outputs": [("Selection 1: Job 150083", first),
+                                                           ("Selection 2: Job 150091", second)],
+                                      "results_by_selection": [("Selection 1: Job 150083", {}),
+                                                               ("Selection 2: Job 150091", {})]}
+    at.run()
+    assert not at.exception, at.exception
+    titles = [h.value for h in at.subheader]
+    assert "Workpaper -- Selection 1: Job 150083" in titles and "Workpaper -- Selection 2: Job 150091" in titles

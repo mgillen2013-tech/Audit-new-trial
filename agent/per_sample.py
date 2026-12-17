@@ -83,18 +83,24 @@ def merge_conclusions(parts: list[tuple[str, ConclusionOutput]]) -> ConclusionOu
     procedures: dict[str, Any] = {}
     for label, c in tagged:
         for p in c.py_procedures:
+            # Only the fields this version's records have ("ties" came later:
+            # merging assumed it and a two-selection run failed at the end).
+            has_ties = "ties" in type(p).model_fields
             got = procedures.get(p.procedure_id)
             if got is None:
-                procedures[p.procedure_id] = p.model_copy(update={
-                    "items": f"Selection {label}: {p.items}" if p.items else "",
-                    "how": f"Selection {label}: {p.how}" if p.how else "", "ties": list(p.ties)})
+                first_p = {"items": f"Selection {label}: {p.items}" if p.items else "",
+                           "how": f"Selection {label}: {p.how}" if p.how else ""}
+                if has_ties:
+                    first_p["ties"] = list(p.ties)
+                procedures[p.procedure_id] = p.model_copy(update=first_p)
                 continue
             done = p.done if _DONE.get(p.done, 0) > _DONE.get(got.done, 0) else got.done
-            procedures[p.procedure_id] = got.model_copy(update={
-                "done": done,
-                "items": "; ".join(x for x in (got.items, f"Selection {label}: {p.items}" if p.items else "") if x),
-                "how": "; ".join(x for x in (got.how, f"Selection {label}: {p.how}" if p.how else "") if x),
-                "ties": list(got.ties) + list(p.ties)})
+            more = {"done": done,
+                    "items": "; ".join(x for x in (got.items, f"Selection {label}: {p.items}" if p.items else "") if x),
+                    "how": "; ".join(x for x in (got.how, f"Selection {label}: {p.how}" if p.how else "") if x)}
+            if has_ties:
+                more["ties"] = list(got.ties) + list(p.ties)
+            procedures[p.procedure_id] = got.model_copy(update=more)
     coverage = None
     covs = [c.sample_coverage for c in cs if c.sample_coverage is not None]
     if covs:

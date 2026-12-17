@@ -178,3 +178,23 @@ def test_the_app_tests_each_selection_in_turn_and_builds_one_or_separate_workboo
             assert [o["wp_name"].rsplit(" - ", 1)[1] for _t, o in out["outputs"]] == ["Selection 1.xlsx",
                                                                                       "Selection 2.xlsx"]
             assert all(o["wp_bytes"] for _t, o in out["outputs"])
+
+
+def test_merging_keeps_each_selections_procedures_coverage_and_rows():
+    # A real two-selection run failed at the very end: merging assumed a
+    # field ("ties") that this version's procedure records do not have.
+    from agent.schemas import ProcedureDone, SampleCoverage
+
+    def full(sid, done):
+        return _conclusion("TS-1", [sid]).model_copy(update={
+            "py_procedures": [ProcedureDone(procedure_id="P1", done=done, items="1 of 1",
+                                            how="" if done == "yes" else "approval email not provided")],
+            "sample_coverage": SampleCoverage(total_required=1, total_found=1, missing=[], coverage_pct=100.0,
+                                              complete=True),
+            "relied_rows": [{"source_file": "MA.xlsm", "sheet": "CTC", "rows": [4, 5] if sid == "1" else [9]}]})
+
+    merged = merge_conclusions([("1", full("1", "yes")), ("2", full("2", "partly"))])
+    (p1,) = merged.py_procedures
+    assert p1.done == "partly" and "Selection 1: 1 of 1" in p1.items and "Selection 2:" in p1.how
+    assert merged.sample_coverage.total_required == 2 and merged.sample_coverage.complete
+    assert merged.relied_rows == [{"source_file": "MA.xlsm", "sheet": "CTC", "rows": [4, 5, 9]}]

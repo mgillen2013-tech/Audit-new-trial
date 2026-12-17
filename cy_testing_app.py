@@ -398,9 +398,10 @@ if py_testing_file is not None:
             f"Why: {_why}\n\n"
             "Fix: upload the original prior-year workpaper (.xlsx) instead."
         )
-_SUPPORT_TYPES = ["pdf", "xlsx", "xlsm", "msg", "eml"]
-_SUPPORT_HELP = ("Emails (.msg from Outlook, or .eml) are read with their attachments. "
-                 "An old-format .xls workbook cannot be read: open it in Excel and save it as .xlsx first.")
+_SUPPORT_TYPES = ["pdf", "xlsx", "xlsm", "msg", "eml", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff"]
+_SUPPORT_HELP = ("Emails (.msg from Outlook, or .eml) are read with their attachments. Screenshots and other "
+                 "images (.png, .jpg...) are read like scanned pages -- keep 'Read scanned/image-only pages' "
+                 "ticked. An old-format .xls workbook cannot be read: open it in Excel and save it as .xlsx first.")
 # Several selections from one listing tab: each selection's support in its
 # own box, and each selection tested on its own, one after another -- the
 # agent never has to guess which document is which selection's.

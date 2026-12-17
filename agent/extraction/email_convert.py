@@ -311,7 +311,8 @@ def _write_email(rec: EmailRecord, stem: str, folder: Path, out: list[Path], not
 
 def expand_emails(paths: list[Path]) -> tuple[list[Path], list[str]]:
     """Support files with every email replaced by its PDF and its readable
-    attachments, in upload order. Non-email files pass through unchanged.
+    attachments, and every image by a one-page PDF, in upload order. Other
+    files pass through unchanged.
 
     Returns (files, notes): notes say which attachments could not be read,
     so a reviewer knows evidence was attached that the agent did not see.
@@ -321,6 +322,19 @@ def expand_emails(paths: list[Path]) -> tuple[list[Path], list[str]]:
     for path in paths:
         path = Path(path)
         suffix = path.suffix.lower()
+        if suffix in _IMAGES:
+            # A screenshot uploaded on its own: a one-page PDF, the same way
+            # an image attached to an email is, so it is read (by OCR) and
+            # shown in the workpaper like any scanned page.
+            from PIL import Image
+
+            target = _unique(path.with_suffix(".pdf"))
+            try:
+                Image.open(path).convert("RGB").save(target, "PDF", resolution=150)
+                out.append(target)
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"{path.name} could not be read as an image ({exc})")
+            continue
         if suffix not in EMAIL_SUFFIXES:
             out.append(path)
             continue

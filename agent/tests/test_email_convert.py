@@ -132,3 +132,15 @@ def test_non_email_files_pass_through_and_a_broken_email_is_reported(tmp_path: P
     files, notes = expand_emails([pdf, bad])
     assert files == [pdf]
     assert any("broken.msg could not be read" in n for n in notes)
+
+
+def test_a_screenshot_uploaded_on_its_own_becomes_a_one_page_pdf(tmp_path: Path):
+    from agent.extraction import extract
+
+    shot = tmp_path / "approval screenshot.png"
+    Image.new("RGB", (800, 400), "white").save(shot)
+    out, notes = expand_emails([shot, tmp_path / "other.pdf"])
+    assert out[0] == tmp_path / "approval screenshot.pdf" and out[0].exists() and not notes
+    assert out[1] == tmp_path / "other.pdf"                       # anything else passes through
+    items = extract(out[0])
+    assert items and items[0].source_type == "image_ocr"          # read like a scanned page
